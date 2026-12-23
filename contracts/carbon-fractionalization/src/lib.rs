@@ -40,6 +40,8 @@ pub enum FractionError {
     InsufficientHolding = 8,
     ProjectNotFound = 9,
     ProjectInactive = 10,
+    PartialRedemption = 11,
+    AlreadyRedeemed = 12,
 }
 
 #[contracttype]
@@ -60,6 +62,8 @@ pub struct Project {
     pub sold_tonnes: i128,
     /// Tonnes retired by holders so far.
     pub retired_tonnes: i128,
+    /// Tonnes burned by a full-supply redemption that unlocked the block.
+    pub redeemed_tonnes: i128,
     pub price_per_tonne: i128,
     pub active: bool,
 }
@@ -88,6 +92,16 @@ pub struct FractionPurchased {
 #[contractevent]
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct FractionRetired {
+    #[topic]
+    pub project_id: u32,
+    #[topic]
+    pub holder: Address,
+    pub tonnes: i128,
+}
+
+#[contractevent]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct FractionRedeemed {
     #[topic]
     pub project_id: u32,
     #[topic]
@@ -139,6 +153,7 @@ impl CarbonFractionalization {
             total_tonnes,
             sold_tonnes: 0,
             retired_tonnes: 0,
+            redeemed_tonnes: 0,
             price_per_tonne,
             active: true,
         };
@@ -155,6 +170,9 @@ impl CarbonFractionalization {
         let mut project = load_project(&env, project_id);
         if caller != project.owner && caller != config.admin {
             fail(&env, FractionError::Unauthorized);
+        }
+        if active && project.redeemed_tonnes > 0 {
+            fail(&env, FractionError::AlreadyRedeemed);
         }
         project.active = active;
         env.storage()
@@ -242,6 +260,47 @@ impl CarbonFractionalization {
             tonnes,
         }
         .publish(&env);
+    }
+
+    /// Burns the full fractional supply to unlock the underlying credit batch.
+    ///
+    /// Redemption is all-or-nothing: `tonnes` must equal the whole block minus
+    /// any tonnes already retired, and the caller must hold all of it. That
+    /// means the block must have sold out and been consolidated into one
+    /// holder; any partial redemption fails with `PartialRedemption` and
+    /// leaves every holding untouched. Returns the tonnes burned, so
+    /// `redeemed + retired == total_tonnes` accounts for the exact batch.
+    pub fn redeem(env: Env, holder: Address, project_id: u32, tonnes: i128) -> i128 {
+        holder.require_auth();
+        let mut project = load_project(&env, project_id);
+        if project.redeemed_tonnes > 0 {
+            fail(&env, FractionError::AlreadyRedeemed);
+        }
+        let required = project.total_tonnes - project.retired_tonnes;
+        if tonnes != required || holding_of(&env, project_id, &holder) != required {
+            fail(&env, FractionError::PartialRedemption);
+        }
+        take_holding(&env, project_id, &holder, tonnes);
+        project.redeemed_tonnes += tonnes;
+        project.active = false;
+        env.storage()
+            .persistent()
+            .set(&DataKey::Project(project_id), &project);
+        FractionRedeemed {
+            project_id,
+            holder,
+            tonnes,
+        }
+        .publish(&env);
+        tonnes
+    }
+
+    /// Fractional tonnes still in circulation:
+    /// `sold - retired - redeemed`. Invariant at all times:
+    /// `available + outstanding + retired + redeemed == total_tonnes`.
+    pub fn outstanding(env: Env, project_id: u32) -> i128 {
+        let project = load_project(&env, project_id);
+        project.sold_tonnes - project.retired_tonnes - project.redeemed_tonnes
     }
 
     pub fn config(env: Env) -> Config {

@@ -196,3 +196,133 @@ fn unknown_project_and_double_initialize_are_rejected() {
         Err(Ok(FractionError::AlreadyInitialized.into()))
     );
 }
+
+// ── Mint/burn parity & supply invariants (issue #1978) ──────────────────────
+
+fn assert_supply_invariant(ctx: &Ctx, holders: &[Address]) {
+    let project = ctx.client.get_project(&ctx.project_id);
+    let held: i128 = holders
+        .iter()
+        .map(|h| ctx.client.holding(&ctx.project_id, h))
+        .sum();
+    // Every tonne of the locked block is accounted for exactly once.
+    assert_eq!(
+        ctx.client.available(&ctx.project_id)
+            + held
+            + project.retired_tonnes
+            + project.redeemed_tonnes,
+        project.total_tonnes
+    );
+    assert_eq!(ctx.client.outstanding(&ctx.project_id), held);
+}
+
+#[test]
+fn supply_invariant_holds_across_buy_transfer_and_retire() {
+    let ctx = setup();
+    let a = funded_buyer(&ctx, PRICE * 300);
+    let b = funded_buyer(&ctx, PRICE * 200);
+    let holders = [a.clone(), b.clone()];
+    assert_supply_invariant(&ctx, &holders);
+
+    ctx.client.buy(&a, &ctx.project_id, &300);
+    ctx.client.buy(&b, &ctx.project_id, &200);
+    assert_supply_invariant(&ctx, &holders);
+
+    ctx.client.transfer(&a, &b, &ctx.project_id, &50);
+    assert_supply_invariant(&ctx, &holders);
+
+    ctx.client.retire(&b, &ctx.project_id, &20);
+    assert_supply_invariant(&ctx, &holders);
+    assert_eq!(ctx.client.outstanding(&ctx.project_id), 480);
+}
+
+#[test]
+fn partial_redemption_fails_until_full_supply_is_held() {
+    let ctx = setup();
+    let a = funded_buyer(&ctx, PRICE * 300);
+    let b = funded_buyer(&ctx, PRICE * 200);
+    ctx.client.buy(&a, &ctx.project_id, &300);
+
+    // Block has not sold out: even redeeming everything in circulation is a
+    // partial redemption of the underlying batch.
+    assert_eq!(
+        ctx.client.try_redeem(&a, &ctx.project_id, &300),
+        Err(Ok(FractionError::PartialRedemption.into()))
+    );
+
+    ctx.client.buy(&b, &ctx.project_id, &200);
+    // Sold out, but neither holder owns the full supply.
+    assert_eq!(
+        ctx.client.try_redeem(&a, &ctx.project_id, &500),
+        Err(Ok(FractionError::PartialRedemption.into()))
+    );
+    assert_eq!(
+        ctx.client.try_redeem(&b, &ctx.project_id, &200),
+        Err(Ok(FractionError::PartialRedemption.into()))
+    );
+    // Failed redemptions leave holdings untouched.
+    assert_eq!(ctx.client.holding(&ctx.project_id, &a), 300);
+    assert_eq!(ctx.client.holding(&ctx.project_id, &b), 200);
+    assert_supply_invariant(&ctx, &[a.clone(), b.clone()]);
+}
+
+#[test]
+fn redeeming_one_hundred_percent_unlocks_the_exact_batch() {
+    let ctx = setup();
+    let a = funded_buyer(&ctx, PRICE * 300);
+    let b = funded_buyer(&ctx, PRICE * 200);
+    ctx.client.buy(&a, &ctx.project_id, &300);
+    ctx.client.buy(&b, &ctx.project_id, &200);
+    ctx.client.transfer(&b, &a, &ctx.project_id, &200);
+
+    // Holding the full supply but asking to burn less is still partial.
+    assert_eq!(
+        ctx.client.try_redeem(&a, &ctx.project_id, &499),
+        Err(Ok(FractionError::PartialRedemption.into()))
+    );
+
+    assert_eq!(ctx.client.redeem(&a, &ctx.project_id, &500), 500);
+    let project = ctx.client.get_project(&ctx.project_id);
+    assert_eq!(project.redeemed_tonnes, 500);
+    assert_eq!(
+        project.redeemed_tonnes + project.retired_tonnes,
+        project.total_tonnes
+    );
+    assert!(!project.active);
+    assert_eq!(ctx.client.holding(&ctx.project_id, &a), 0);
+    assert_eq!(ctx.client.outstanding(&ctx.project_id), 0);
+    assert_supply_invariant(&ctx, &[a.clone(), b.clone()]);
+
+    // The batch can only be unlocked once, and sales cannot resume.
+    assert_eq!(
+        ctx.client.try_redeem(&a, &ctx.project_id, &500),
+        Err(Ok(FractionError::AlreadyRedeemed.into()))
+    );
+    assert_eq!(
+        ctx.client.try_set_active(&ctx.owner, &ctx.project_id, &true),
+        Err(Ok(FractionError::AlreadyRedeemed.into()))
+    );
+    let late = funded_buyer(&ctx, PRICE);
+    assert_eq!(
+        ctx.client.try_buy(&late, &ctx.project_id, &1),
+        Err(Ok(FractionError::ProjectInactive.into()))
+    );
+}
+
+#[test]
+fn retired_tonnes_reduce_the_supply_required_to_redeem() {
+    let ctx = setup();
+    let a = funded_buyer(&ctx, PRICE * 500);
+    ctx.client.buy(&a, &ctx.project_id, &500);
+    ctx.client.retire(&a, &ctx.project_id, &5);
+
+    assert_eq!(
+        ctx.client.try_redeem(&a, &ctx.project_id, &500),
+        Err(Ok(FractionError::PartialRedemption.into()))
+    );
+    assert_eq!(ctx.client.redeem(&a, &ctx.project_id, &495), 495);
+    let project = ctx.client.get_project(&ctx.project_id);
+    assert_eq!(project.retired_tonnes + project.redeemed_tonnes, 500);
+    assert_eq!(ctx.client.outstanding(&ctx.project_id), 0);
+    assert_supply_invariant(&ctx, &[a]);
+}

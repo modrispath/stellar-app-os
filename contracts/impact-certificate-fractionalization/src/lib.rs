@@ -46,11 +46,14 @@ pub enum ImpactFractionError {
     NotCertificateOwner = 3_735_574,
     SelfTransfer = 3_735_575,
     PlotNotOpen = 3_735_576,
+    PartialRedemption = 3_735_577,
+    AlreadyRedeemed = 3_735_578,
 }
 
 const _: () = {
     assert!(ImpactFractionError::AlreadyInitialized as u32 == standard::global_code(56, 1));
     assert!(ImpactFractionError::PlotNotOpen as u32 == standard::global_code(56, 24));
+    assert!(ImpactFractionError::AlreadyRedeemed as u32 == standard::global_code(56, 26));
 };
 
 #[contracttype]
@@ -60,6 +63,7 @@ pub enum PlotStatus {
     Funded,
     Minted,
     Cancelled,
+    Redeemed,
 }
 
 #[contracttype]
@@ -98,6 +102,7 @@ pub struct Plot {
     pub total_contributed: i128,
     pub beneficiary_count: u32,
     pub shares_minted: i128,
+    pub shares_redeemed: i128,
     pub metadata: PlotMetadata,
 }
 
@@ -202,6 +207,16 @@ pub struct SharesTransferred {
     #[topic]
     pub from: Address,
     pub to: Address,
+    pub shares: i128,
+}
+
+#[contractevent]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct SharesRedeemed {
+    #[topic]
+    pub plot_id: u32,
+    #[topic]
+    pub holder: Address,
     pub shares: i128,
 }
 
@@ -313,6 +328,7 @@ impl ImpactCertificateFractionalization {
             total_contributed: 0,
             beneficiary_count: 0,
             shares_minted: 0,
+            shares_redeemed: 0,
             metadata: params.metadata,
         };
         env.storage()
@@ -430,6 +446,9 @@ impl ImpactCertificateFractionalization {
         }
         if plot.status == PlotStatus::Minted {
             fail(&env, ImpactFractionError::AlreadyMinted);
+        }
+        if plot.status == PlotStatus::Redeemed {
+            fail(&env, ImpactFractionError::AlreadyRedeemed);
         }
         if plot.status == PlotStatus::Cancelled {
             fail(&env, ImpactFractionError::PlotCancelled);
@@ -561,6 +580,9 @@ impl ImpactCertificateFractionalization {
         if plot.status == PlotStatus::Minted {
             fail(&env, ImpactFractionError::AlreadyMinted);
         }
+        if plot.status == PlotStatus::Redeemed {
+            fail(&env, ImpactFractionError::AlreadyRedeemed);
+        }
         if plot.status == PlotStatus::Cancelled {
             fail(&env, ImpactFractionError::PlotCancelled);
         }
@@ -638,6 +660,64 @@ impl ImpactCertificateFractionalization {
             shares,
         }
         .publish(&env);
+    }
+
+    /// Burns 100% of the fractional shares to unlock the underlying
+    /// impact certificate.
+    ///
+    /// All-or-nothing: `shares` must equal `total_shares` and the caller must
+    /// hold all of them (consolidating other holders' certificates first via
+    /// `transfer_shares`). Any partial redemption fails with
+    /// `PartialRedemption` and leaves every certificate untouched. On success
+    /// the caller's certificate is burned, the plot becomes `Redeemed`, and
+    /// the burned share count is returned.
+    pub fn redeem(env: Env, holder: Address, plot_id: u32, shares: i128) -> i128 {
+        holder.require_auth();
+        let mut plot = load_plot(&env, plot_id);
+        if plot.status == PlotStatus::Redeemed {
+            fail(&env, ImpactFractionError::AlreadyRedeemed);
+        }
+        if plot.status != PlotStatus::Minted {
+            fail(&env, ImpactFractionError::PlotNotFunded);
+        }
+        let required = plot.total_shares - plot.shares_redeemed;
+        if shares != required || Self::shares_of(env.clone(), plot_id, holder.clone()) != required
+        {
+            fail(&env, ImpactFractionError::PartialRedemption);
+        }
+        if let Some(token_id) = env
+            .storage()
+            .persistent()
+            .get::<DataKey, u64>(&DataKey::CertificateOf(plot_id, holder.clone()))
+        {
+            env.storage()
+                .persistent()
+                .remove(&DataKey::Certificate(token_id));
+            env.storage()
+                .persistent()
+                .remove(&DataKey::CertificateOf(plot_id, holder.clone()));
+        }
+        plot.shares_redeemed += shares;
+        plot.status = PlotStatus::Redeemed;
+        plot.active = false;
+        env.storage()
+            .persistent()
+            .set(&DataKey::Plot(plot_id), &plot);
+        SharesRedeemed {
+            plot_id,
+            holder,
+            shares,
+        }
+        .publish(&env);
+        shares
+    }
+
+    /// Fractional shares still in circulation:
+    /// `shares_minted - shares_redeemed`. Before redemption this always
+    /// equals `total_shares`; after a full redemption it is zero.
+    pub fn outstanding_shares(env: Env, plot_id: u32) -> i128 {
+        let plot = load_plot(&env, plot_id);
+        plot.shares_minted - plot.shares_redeemed
     }
 
     pub fn get_plot(env: Env, plot_id: u32) -> Plot {
@@ -774,7 +854,7 @@ fn refundable(env: &Env, plot: &Plot) -> bool {
         PlotStatus::Funded => {
             env.ledger().timestamp() >= plot.deadline.saturating_add(REFUND_GRACE_SECONDS)
         }
-        PlotStatus::Minted => false,
+        PlotStatus::Minted | PlotStatus::Redeemed => false,
     }
 }
 

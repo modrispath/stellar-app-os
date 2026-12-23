@@ -528,3 +528,106 @@ fn error_codes_use_the_allocated_crate_block() {
         3
     );
 }
+
+// ── Mint/burn parity & supply invariants (issue #1978) ──────────────────────
+
+#[test]
+fn minted_shares_always_sum_to_total_supply_across_transfers() {
+    let ctx = setup();
+    let [a, b, c] = fund_plot(&ctx);
+    ctx.client.mint_shares(&ctx.verifier, &ctx.plot_id);
+    assert_eq!(ctx.client.outstanding_shares(&ctx.plot_id), SHARES);
+
+    let a_id = ctx.client.certificate_of(&ctx.plot_id, &a).unwrap();
+    ctx.client.transfer_shares(&a, &b, &a_id, &15);
+    let c_id = ctx.client.certificate_of(&ctx.plot_id, &c).unwrap();
+    let d = Address::generate(&ctx.env);
+    ctx.client.transfer_shares(&c, &d, &c_id, &30);
+
+    let total = ctx.client.shares_of(&ctx.plot_id, &a)
+        + ctx.client.shares_of(&ctx.plot_id, &b)
+        + ctx.client.shares_of(&ctx.plot_id, &c)
+        + ctx.client.shares_of(&ctx.plot_id, &d);
+    assert_eq!(total, SHARES);
+    assert_eq!(ctx.client.outstanding_shares(&ctx.plot_id), SHARES);
+    assert_eq!(ctx.client.get_plot(&ctx.plot_id).shares_minted, SHARES);
+}
+
+#[test]
+fn redeem_before_mint_is_rejected() {
+    let ctx = setup();
+    let [a, _, _] = fund_plot(&ctx);
+    assert_eq!(
+        ctx.client.try_redeem(&a, &ctx.plot_id, &SHARES),
+        Err(Ok(ImpactFractionError::PlotNotFunded.into()))
+    );
+}
+
+#[test]
+fn partial_redemption_fails_cleanly_for_every_non_full_holder() {
+    let ctx = setup();
+    let [a, b, c] = fund_plot(&ctx);
+    ctx.client.mint_shares(&ctx.verifier, &ctx.plot_id);
+    let outsider = Address::generate(&ctx.env);
+
+    // Burning only one's own fraction, claiming the full supply without
+    // holding it, and redeeming as a non-holder are all partial.
+    for (who, shares) in [(&a, 40), (&a, SHARES), (&b, 30), (&outsider, SHARES), (&a, 0)] {
+        assert_eq!(
+            ctx.client.try_redeem(who, &ctx.plot_id, &shares),
+            Err(Ok(ImpactFractionError::PartialRedemption.into()))
+        );
+    }
+    // Nothing was burned.
+    assert_eq!(ctx.client.shares_of(&ctx.plot_id, &a), 40);
+    assert_eq!(ctx.client.shares_of(&ctx.plot_id, &b), 30);
+    assert_eq!(ctx.client.shares_of(&ctx.plot_id, &c), 30);
+    assert_eq!(ctx.client.outstanding_shares(&ctx.plot_id), SHARES);
+    assert_eq!(ctx.client.get_plot(&ctx.plot_id).status, PlotStatus::Minted);
+}
+
+#[test]
+fn redeeming_one_hundred_percent_burns_the_certificate_and_unlocks() {
+    let ctx = setup();
+    let [a, b, c] = fund_plot(&ctx);
+    ctx.client.mint_shares(&ctx.verifier, &ctx.plot_id);
+    let b_id = ctx.client.certificate_of(&ctx.plot_id, &b).unwrap();
+    let c_id = ctx.client.certificate_of(&ctx.plot_id, &c).unwrap();
+    ctx.client.transfer_shares(&b, &a, &b_id, &30);
+    ctx.client.transfer_shares(&c, &a, &c_id, &30);
+    assert_eq!(ctx.client.shares_of(&ctx.plot_id, &a), SHARES);
+    let a_id = ctx.client.certificate_of(&ctx.plot_id, &a).unwrap();
+
+    // Full holder, partial burn: still rejected.
+    assert_eq!(
+        ctx.client.try_redeem(&a, &ctx.plot_id, &(SHARES - 1)),
+        Err(Ok(ImpactFractionError::PartialRedemption.into()))
+    );
+
+    assert_eq!(ctx.client.redeem(&a, &ctx.plot_id, &SHARES), SHARES);
+    let plot = ctx.client.get_plot(&ctx.plot_id);
+    assert_eq!(plot.status, PlotStatus::Redeemed);
+    assert_eq!(plot.shares_redeemed, SHARES);
+    assert_eq!(plot.shares_minted, SHARES);
+    assert!(!plot.active);
+    assert_eq!(ctx.client.shares_of(&ctx.plot_id, &a), 0);
+    assert_eq!(ctx.client.certificate_of(&ctx.plot_id, &a), None);
+    assert_eq!(ctx.client.get_certificate(&a_id), None);
+    assert_eq!(ctx.client.outstanding_shares(&ctx.plot_id), 0);
+
+    // The certificate can only be unlocked once; no re-mint, refund or
+    // transfer of the burned certificate afterwards.
+    assert_eq!(
+        ctx.client.try_redeem(&a, &ctx.plot_id, &SHARES),
+        Err(Ok(ImpactFractionError::AlreadyRedeemed.into()))
+    );
+    assert_eq!(
+        ctx.client.try_mint_shares(&ctx.verifier, &ctx.plot_id),
+        Err(Ok(ImpactFractionError::AlreadyRedeemed.into()))
+    );
+    assert_eq!(
+        ctx.client.try_transfer_shares(&a, &b, &a_id, &1),
+        Err(Ok(ImpactFractionError::CertificateNotFound.into()))
+    );
+    assert!(!ctx.client.is_refundable(&ctx.plot_id, &a));
+}
